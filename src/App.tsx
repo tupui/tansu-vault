@@ -12,6 +12,7 @@ import { WalletProvider } from '@/components/WalletProvider';
 import { NetworkProvider } from '@/contexts/NetworkContext';
 import { FiatCurrencyProvider } from '@/contexts/FiatCurrencyContext';
 import NotFound from "./pages/NotFound";
+import { CarbonAdminPanel } from "./pages/CarbonAdminPanel";
 
 const queryClient = new QueryClient();
 

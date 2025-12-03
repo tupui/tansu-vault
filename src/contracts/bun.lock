@@ -5,6 +5,7 @@
       "name": "contracts",
       "dependencies": {
         "@stellar/stellar-sdk": "^14.1.1",
+        "@stellarcarbon/sc-sdk": "^0.21.1",
         "buffer": "6.0.3",
       },
       "devDependencies": {
@@ -22,6 +23,8 @@
     "@stellar/stellar-base": ["@stellar/stellar-base@14.0.0", "", { "dependencies": { "@noble/curves": "^1.9.6", "@stellar/js-xdr": "^3.1.2", "base32.js": "^0.1.0", "bignumber.js": "^9.3.1", "buffer": "^6.0.3", "sha.js": "^2.4.12" } }, "sha512-CM84WNbj1GoB4FSWof4In60I6+m5ja0jbUFGKFmpYxabbgiU3Nmf29k9ZM9rkFwdyApgG2kFrB5WEwwoOHSmVA=="],
 
     "@stellar/stellar-sdk": ["@stellar/stellar-sdk@14.1.1", "", { "dependencies": { "@stellar/stellar-base": "^14.0.0", "axios": "^1.8.4", "bignumber.js": "^9.3.1", "eventsource": "^2.0.2", "feaxios": "^0.0.23", "randombytes": "^2.1.0", "toml": "^3.0.0", "urijs": "^1.19.1" } }, "sha512-yu9E9fENEOgt26U/YaApQUUn6TRRhnEzzEOey3y43Nf4l08nbUmlzWYLMl9lcEzEilM68D3ENnEWxBuPylKLQQ=="],
+
+    "@stellarcarbon/sc-sdk": ["@stellarcarbon/sc-sdk@0.21.1", "", {}, "sha512-q55Al7Jfk3m3vsL0Xo3VzqOa/DT4zm03yyq4/LfUohkgI7eCrX9xmCudb/2Gy+oBnD55ph6hjWCmK7HQUpuOfw=="],
 
     "asynckit": ["asynckit@0.4.0", "", {}, "sha512-Oei9OH4tRh0YqU3GxhX79dM/mwVgvbZJaSNaRk+bshkj0S5cfHcgYakreBjrHwatXKbz+IoIdYLxrKim2MjW0Q=="],
 

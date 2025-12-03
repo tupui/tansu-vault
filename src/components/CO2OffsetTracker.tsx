@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+/* eslint-disable react-hooks/exhaustive-deps */
+import React, { useState, useEffect, useMemo } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -9,145 +10,210 @@ import {
   Leaf, 
   DollarSign, 
   TrendingUp, 
-  Calendar,
   RefreshCw,
   ExternalLink,
   Coins,
   Target
 } from 'lucide-react';
-import { getFeeReceiverForCO2, getVaultAnalytics } from '@/lib/defindex-service';
-import { useToast } from '@/hooks/use-toast';
+
+import { getVaultAnalytics } from '@/lib/defindex-service';
 import { getAccountBalances } from '@/lib/stellar';
 import { useWallet } from '@/hooks/useWallet';
 
+import { fetchCarbonQuote } from '@/lib/stellarcarbon-utils';
+import type { CarbonQuoteResponse } from '@stellarcarbon/sc-sdk';
+
+import { getXlmRateWithFallback } from '@/lib/fx';
+import { useFiatCurrency } from '@/contexts/FiatCurrencyContext';
+import { useFiatConversion } from '@/hooks/useFiatConversion';
+import { formatFiatAmount as fallbackFormatFiatAmount } from '@/lib/fiat-currencies';
+
 interface CO2OffsetData {
   feeReceiver: string;
-  currentBalance: number;
-  totalFeesCollected: number;
-  feesAvailableForCO2: number;
+  currentBalanceXlm: number;
+  totalFeesCollectedXlm: number;
+  feesAvailableForCO2Xlm: number;
   lastCollection: Date | null;
-  carbonOffsetPotential: number; // Estimated CO2 tons that can be offset
-  targetAmount: number; // Target amount for next offset purchase
+
+  xlmFiat?: number;
+  carbonUsdPerKg?: number;
+  carbonFiatPerKg?: number;
+
+  carbonOffsetPotentialTons: number;
+  targetAmountXlm: number;
+
+  currentBalanceFiat: number;
+  targetAmountFiat: number;
+  feesAvailableForCO2Fiat: number;
+  totalFeesCollectedFiat: number;
 }
 
 interface CO2OffsetTrackerProps {
   className?: string;
 }
 
+const TARGET_CO2_TONS = 10;
+
 export const CO2OffsetTracker: React.FC<CO2OffsetTrackerProps> = ({ className }) => {
   const { address } = useWallet();
-  const [co2Data, setCo2Data] = useState<CO2OffsetData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const { toast } = useToast();
 
-  // CO2 offset rates (example rates - should be updated with real data)
-  const CO2_OFFSET_RATE_XLM = 0.5; // XLM per ton of CO2
-  const TARGET_CO2_TONS = 10; // Target tons of CO2 to offset
+  const { getCurrentCurrency, quoteCurrency } = useFiatCurrency();
+  const { formatFiatAmount: formatWithHook } = useFiatConversion();
+  const currentCurrency = getCurrentCurrency();
+
+  const [co2Data, setCo2Data] = useState<CO2OffsetData | null>(null);
+  const [quote, setQuote] = useState<CarbonQuoteResponse | null>(null);
+  const [xlmFiat, setXlmFiat] = useState<number | null>(null);
+
+  const [loading, setLoading] = useState(true);
+  const [loadingRates, setLoadingRates] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const formatFiat = (value: number | undefined | null) => {
+    if (value == null || !Number.isFinite(value)) return '—';
+    try {
+      return formatWithHook(value);
+    } catch {
+      return fallbackFormatFiatAmount(value, currentCurrency);
+    }
+  };
+
+  const loadPricing = async () => {
+    setLoadingRates(true);
+    try {
+      const [q, xlmRate] = await Promise.all([
+        fetchCarbonQuote(),
+        getXlmRateWithFallback(quoteCurrency),
+      ]);
+      setQuote(q);
+      setXlmFiat(xlmRate || null);
+    } catch (e) {
+      console.warn('Pricing load failed:', e);
+    } finally {
+      setLoadingRates(false);
+    }
+  };
+
+  const carbonUsdPerKg = useMemo(() => {
+    if (!quote?.average_price) return undefined;
+    const v = parseFloat(quote.average_price);
+    return Number.isFinite(v) && v > 0 ? v : undefined;
+  }, [quote]);
+
+  const [xlmUsd, setXlmUsd] = useState<number | null>(null);
+  useEffect(() => {
+    (async () => {
+      try {
+        const usd = await getXlmRateWithFallback('USD');
+        setXlmUsd(usd || null);
+      } catch {
+        setXlmUsd(null);
+      }
+    })();
+  }, []);
+
+  const carbonFiatPerKg = useMemo(() => {
+    if (!carbonUsdPerKg || !xlmFiat || !xlmUsd) return undefined;
+    const usdToFiat = xlmFiat / xlmUsd;
+    return carbonUsdPerKg * usdToFiat;
+  }, [carbonUsdPerKg, xlmFiat, xlmUsd]);
 
   const loadCO2Data = async () => {
     try {
       setLoading(true);
       setError(null);
 
-      // Start with default values
-      let feeReceiver = '';
-      let currentBalance = 0;
-      let totalFeesCollected = 0;
-      let feesAvailableForCO2 = 0;
+      // ✅ Fee receiver STRICTLY from env; no fallback.
+      const feeReceiver = (import.meta.env.VITE_FEE_RECEIVER_ADDRESS as string | undefined)?.trim();
+      if (!feeReceiver) {
+        setError('Missing VITE_FEE_RECEIVER_ADDRESS environment variable.');
+        setCo2Data(null);
+        return;
+      }
 
-      // Try to get fee receiver address from DeFindex vault
+      // XLM balance of fee receiver
+      let currentBalanceXlm = 0;
       try {
-        feeReceiver = await getFeeReceiverForCO2('testnet');
+        const balances = await getAccountBalances(feeReceiver);
+        const native = balances.find(b => b.asset_type === 'native')?.balance || '0';
+        currentBalanceXlm = parseFloat(native);
       } catch (err) {
-        console.warn('Failed to get fee receiver:', err);
-        feeReceiver = 'CBEEH4UPEYYJIT6INNYMXOXP5UTN6IBU3NKQFOFUYCZM2IHYITW6N22Z'; // Fallback from contract history
+        console.warn('Failed to fetch fee receiver balance:', err);
+        currentBalanceXlm = 0;
       }
 
-      // Try to get current balance of fee receiver address
-      if (feeReceiver) {
-        try {
-          const balances = await getAccountBalances(feeReceiver);
-          const xlmBalance = balances.find(b => b.asset_type === 'native')?.balance || '0';
-          currentBalance = parseFloat(xlmBalance);
-        } catch (err) {
-          console.warn('Failed to get fee receiver balance:', err);
-          currentBalance = 0;
-        }
-      }
-
-      // Try to get vault analytics for fee data (optional)
+      // Vault analytics (optional)
+      let totalFeesCollectedXlm = 0;
+      let feesAvailableForCO2Xlm = currentBalanceXlm;
       try {
         const analytics = await getVaultAnalytics('testnet');
         const feeData = analytics.feeData;
-        totalFeesCollected = parseFloat(feeData.totalFeesCollected) || 0;
-        feesAvailableForCO2 = parseFloat(feeData.feesAvailableForCO2) || currentBalance;
-      } catch (err) {
-        console.warn('Failed to get vault analytics:', err);
-        // Use current balance as available for CO2
-        feesAvailableForCO2 = currentBalance;
+        totalFeesCollectedXlm = parseFloat(feeData.totalFeesCollected) || 0;
+        feesAvailableForCO2Xlm = parseFloat(feeData.feesAvailableForCO2) || currentBalanceXlm;
+      } catch {
+        // fine: analytics might not be present yet
       }
 
-      const co2Data: CO2OffsetData = {
-        feeReceiver,
-        currentBalance,
-        totalFeesCollected,
-        feesAvailableForCO2,
-        lastCollection: null, // TODO: Track collection dates
-        carbonOffsetPotential: currentBalance / CO2_OFFSET_RATE_XLM,
-        targetAmount: TARGET_CO2_TONS * CO2_OFFSET_RATE_XLM
-      };
+      const _xlmFiat = xlmFiat ?? 0;
+      const _carbonFiatPerKg = carbonFiatPerKg ?? 0;
+      const _carbonUsdPerKg = carbonUsdPerKg ?? 0;
 
-      setCo2Data(co2Data);
+      const carbonOffsetPotentialTons =
+        _xlmFiat > 0 && _carbonFiatPerKg > 0
+          ? (currentBalanceXlm * _xlmFiat) / (_carbonFiatPerKg * 1000)
+          : 0;
+
+      const targetFiat = _carbonFiatPerKg > 0 ? TARGET_CO2_TONS * 1000 * _carbonFiatPerKg : 0;
+      const targetAmountXlm = _xlmFiat > 0 ? targetFiat / _xlmFiat : 0;
+
+      const currentBalanceFiat = currentBalanceXlm * _xlmFiat;
+      const feesAvailableForCO2Fiat = feesAvailableForCO2Xlm * _xlmFiat;
+      const totalFeesCollectedFiat = totalFeesCollectedXlm * _xlmFiat;
+
+      setCo2Data({
+        feeReceiver,
+        currentBalanceXlm,
+        totalFeesCollectedXlm,
+        feesAvailableForCO2Xlm,
+        lastCollection: null,
+
+        xlmFiat: _xlmFiat || undefined,
+        carbonUsdPerKg: _carbonUsdPerKg || undefined,
+        carbonFiatPerKg: _carbonFiatPerKg || undefined,
+
+        carbonOffsetPotentialTons,
+        targetAmountXlm,
+
+        currentBalanceFiat,
+        targetAmountFiat: targetFiat,
+        feesAvailableForCO2Fiat,
+        totalFeesCollectedFiat,
+      });
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : 'Failed to load CO2 offset data';
-      setError(errorMessage);
+      const msg = err instanceof Error ? err.message : 'Failed to load CO₂ offset data';
+      setError(msg);
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
+    loadPricing();
+  }, [quoteCurrency]);
+
+  useEffect(() => {
     loadCO2Data();
-    // Refresh data every 30 seconds
     const interval = setInterval(loadCO2Data, 30000);
     return () => clearInterval(interval);
-  }, [address]);
-
-  const formatNumber = (value: number): string => {
-    if (value >= 1000000) {
-      return (value / 1000000).toFixed(2) + 'M';
-    } else if (value >= 1000) {
-      return (value / 1000).toFixed(2) + 'K';
-    } else {
-      return value.toFixed(7);
-    }
-  };
-
-  const formatCurrency = (value: number): string => {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: 'USD',
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    }).format(value);
-  };
+  }, [address, xlmFiat, carbonUsdPerKg, carbonFiatPerKg]);
 
   const getProgressPercentage = (): number => {
-    if (!co2Data) return 0;
-    return Math.min((co2Data.currentBalance / co2Data.targetAmount) * 100, 100);
-  };
-
-  const getProgressColor = (): string => {
-    const percentage = getProgressPercentage();
-    if (percentage >= 100) return 'bg-green-500';
-    if (percentage >= 75) return 'bg-yellow-500';
-    if (percentage >= 50) return 'bg-blue-500';
-    return 'bg-red-500';
+    if (!co2Data || !co2Data.targetAmountXlm || co2Data.targetAmountXlm <= 0) return 0;
+    return Math.min((co2Data.currentBalanceXlm / co2Data.targetAmountXlm) * 100, 100);
   };
 
   const canPurchaseOffset = (): boolean => {
-    return co2Data ? co2Data.currentBalance >= co2Data.targetAmount : false;
+    return !!co2Data && co2Data.currentBalanceXlm >= (co2Data.targetAmountXlm || Infinity);
   };
 
   const openStellarExpert = () => {
@@ -159,7 +225,14 @@ export const CO2OffsetTracker: React.FC<CO2OffsetTrackerProps> = ({ className })
     }
   };
 
-  if (loading) {
+  const formatNumber = (value: number): string => {
+    if (!Number.isFinite(value)) return '0';
+    if (value >= 1_000_000) return (value / 1_000_000).toFixed(2) + 'M';
+    if (value >= 1_000) return (value / 1_000).toFixed(2) + 'K';
+    return value.toFixed(7);
+  };
+
+  if (loading || loadingRates) {
     return (
       <div className={`space-y-6 ${className}`}>
         <Card>
@@ -187,7 +260,7 @@ export const CO2OffsetTracker: React.FC<CO2OffsetTrackerProps> = ({ className })
               variant="outline" 
               size="sm" 
               className="ml-2"
-              onClick={loadCO2Data}
+              onClick={() => { loadPricing(); loadCO2Data(); }}
             >
               <RefreshCw className="h-4 w-4 mr-1" />
               Retry
@@ -203,9 +276,7 @@ export const CO2OffsetTracker: React.FC<CO2OffsetTrackerProps> = ({ className })
       <div className={className}>
         <Alert>
           <Leaf className="h-4 w-4" />
-          <AlertDescription>
-            No CO2 offset data available
-          </AlertDescription>
+          <AlertDescription>No CO₂ offset data available</AlertDescription>
         </Alert>
       </div>
     );
@@ -222,21 +293,38 @@ export const CO2OffsetTracker: React.FC<CO2OffsetTrackerProps> = ({ className })
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-6">
+          {/* Live pricing summary (fiat-aware) */}
+          <div className="grid grid-cols-2 gap-4">
+            <div className="text-center p-3 bg-muted rounded-lg">
+              <div className="text-xs text-muted-foreground uppercase">CARBON Price</div>
+              <div className="text-lg font-semibold">
+                {co2Data.carbonFiatPerKg
+                  ? `${formatFiat(co2Data.carbonFiatPerKg)}`
+                  : '—'} <span className="text-xs text-muted-foreground">/ kg</span>
+              </div>
+            </div>
+            <div className="text-center p-3 bg-muted rounded-lg">
+              <div className="text-xs text-muted-foreground uppercase">XLM Price</div>
+              <div className="text-lg font-semibold">
+                {co2Data.xlmFiat ? formatFiat(co2Data.xlmFiat) : '—'} <span className="text-xs text-muted-foreground">/ XLM</span>
+              </div>
+            </div>
+          </div>
+
           {/* Progress towards target */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-sm font-medium">Progress to Next Offset Purchase</span>
               <span className="text-sm text-muted-foreground">
-                {formatNumber(co2Data.currentBalance)} / {formatNumber(co2Data.targetAmount)} XLM
+                {formatNumber(co2Data.currentBalanceXlm)} XLM
+                {' · '}
+                {formatFiat(co2Data.currentBalanceFiat)} / {formatFiat(co2Data.targetAmountFiat)}
               </span>
             </div>
-            <Progress 
-              value={getProgressPercentage()} 
-              className="h-2"
-            />
+            <Progress value={getProgressPercentage()} className="h-2" />
             <div className="flex items-center justify-between text-sm">
               <span className="text-muted-foreground">
-                {co2Data.carbonOffsetPotential.toFixed(2)} tons CO₂ potential
+                {co2Data.carbonOffsetPotentialTons.toFixed(2)} tons CO₂ potential
               </span>
               <span className="text-muted-foreground">
                 Target: {TARGET_CO2_TONS} tons CO₂
@@ -248,13 +336,15 @@ export const CO2OffsetTracker: React.FC<CO2OffsetTrackerProps> = ({ className })
           <div className="grid grid-cols-2 gap-4">
             <div className="text-center p-4 bg-muted rounded-lg">
               <div className="text-2xl font-bold text-green-600">
-                {formatNumber(co2Data.currentBalance)}
+                {formatNumber(co2Data.currentBalanceXlm)}
               </div>
-              <div className="text-sm text-muted-foreground">XLM Available</div>
+              <div className="text-sm text-muted-foreground">
+                XLM Available ({formatFiat(co2Data.currentBalanceFiat)})
+              </div>
             </div>
             <div className="text-center p-4 bg-muted rounded-lg">
               <div className="text-2xl font-bold text-blue-600">
-                {co2Data.carbonOffsetPotential.toFixed(1)}
+                {co2Data.carbonOffsetPotentialTons.toFixed(2)}
               </div>
               <div className="text-sm text-muted-foreground">Tons CO₂</div>
             </div>
@@ -300,12 +390,14 @@ export const CO2OffsetTracker: React.FC<CO2OffsetTrackerProps> = ({ className })
           <div className="grid grid-cols-2 gap-4">
             <div>
               <p className="text-sm font-medium text-muted-foreground">Total Fees Collected</p>
-              <p className="text-lg font-semibold">{formatNumber(co2Data.totalFeesCollected)} XLM</p>
+              <p className="text-lg font-semibold">
+                {formatNumber(co2Data.totalFeesCollectedXlm)} XLM · {formatFiat(co2Data.totalFeesCollectedFiat)}
+              </p>
             </div>
             <div>
-              <p className="text-sm font-medium text-muted-foreground">Available for CO2</p>
+              <p className="text-sm font-medium text-muted-foreground">Available for CO₂</p>
               <p className="text-lg font-semibold text-green-600">
-                {formatNumber(co2Data.feesAvailableForCO2)} XLM
+                {formatNumber(co2Data.feesAvailableForCO2Xlm)} XLM · {formatFiat(co2Data.feesAvailableForCO2Fiat)}
               </p>
             </div>
           </div>
@@ -341,61 +433,46 @@ export const CO2OffsetTracker: React.FC<CO2OffsetTrackerProps> = ({ className })
           <Alert>
             <Leaf className="h-4 w-4" />
             <AlertDescription>
-              <strong>Carbon Neutrality Goal:</strong> The vault automatically collects fees that are 
-              allocated to purchase carbon offsets. This ensures that the environmental impact of 
-              DeFi operations is neutralized through verified carbon offset programs.
+              <strong>Carbon Neutrality Goal:</strong> Vault fees are collected and swapped into CARBON,
+              then sunk to offset emissions via StellarCarbon.
             </AlertDescription>
           </Alert>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="text-center p-4 border rounded-lg">
               <div className="text-2xl font-bold text-green-600">
-                {co2Data.carbonOffsetPotential.toFixed(1)}
+                {co2Data.carbonOffsetPotentialTons.toFixed(2)}
               </div>
               <div className="text-sm text-muted-foreground">Tons CO₂ Offset Potential</div>
             </div>
             <div className="text-center p-4 border rounded-lg">
               <div className="text-2xl font-bold text-blue-600">
-                {(co2Data.carbonOffsetPotential * 0.5).toFixed(1)}
+                {(co2Data.carbonOffsetPotentialTons * 0.5).toFixed(1)}
               </div>
               <div className="text-sm text-muted-foreground">Equivalent Trees Planted</div>
             </div>
             <div className="text-center p-4 border rounded-lg">
               <div className="text-2xl font-bold text-purple-600">
-                {(co2Data.carbonOffsetPotential * 2.5).toFixed(1)}
+                {(co2Data.carbonOffsetPotentialTons * 1.55).toFixed(1)}
               </div>
-              <div className="text-sm text-muted-foreground">Miles Driven Offset</div>
+              <div className="text-sm text-muted-foreground">Metric Tons CO₂e Saved</div>
             </div>
           </div>
 
-          <div className="space-y-4">
-            <div className="text-sm text-muted-foreground">
-              <p>
-                <strong>How it works:</strong> Every transaction in the vault generates a small fee. 
-                These fees are automatically sent to the designated fee receiver address. Once enough 
-                funds are collected, they can be used to purchase verified carbon offsets, making the 
-                entire DeFi ecosystem more environmentally sustainable.
-              </p>
-            </div>
-
-            <div className="bg-green-50 dark:bg-green-900/20 p-4 rounded-lg border border-green-200 dark:border-green-800">
-              <h4 className="font-semibold text-green-800 dark:text-green-200 mb-2">Carbon Offset Strategy</h4>
-              <ul className="text-sm text-green-700 dark:text-green-300 space-y-1">
-                <li>• Automated fee collection from all vault transactions</li>
-                <li>• Quarterly carbon offset purchases from verified providers</li>
-                <li>• Transparent tracking of environmental impact</li>
-                <li>• Integration with verified carbon credit registries</li>
-              </ul>
-            </div>
+          <div className="space-y-4 text-sm text-muted-foreground">
+            <p>
+              <strong>How it works:</strong> Fees accrue in the fee-receiver account. When the XLM balance
+              reaches the target (worth ~{TARGET_CO2_TONS} tons CO₂ at current prices), funds are swapped to
+              CARBON and sunk via StellarCarbon.
+            </p>
           </div>
         </CardContent>
       </Card>
 
-      {/* Refresh Button */}
       <div className="flex justify-center">
-        <Button onClick={loadCO2Data} variant="outline">
+        <Button onClick={() => { loadPricing(); loadCO2Data(); }} variant="outline">
           <RefreshCw className="h-4 w-4 mr-2" />
-          Refresh CO2 Data
+          Refresh CO₂ Data
         </Button>
       </div>
     </div>
